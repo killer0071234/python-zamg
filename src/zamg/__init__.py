@@ -1,6 +1,6 @@
 """Asynchronous Python client for GeoSphere Austria weather data."""
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 from .exceptions import (
     ZamgApiError,
