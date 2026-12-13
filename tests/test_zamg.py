@@ -1,4 +1,5 @@
 """Tests GeoSphere Austria."""  # fmt: skip
+import asyncio
 import json
 import pathlib
 import zoneinfo
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 import aiohttp
 import pytest
-from aiohttp.client_exceptions import ServerTimeoutError
+from aiohttp.client_exceptions import ServerDisconnectedError, ServerTimeoutError
 
 from src.zamg.exceptions import (
     ZamgApiError,
@@ -17,7 +18,7 @@ from src.zamg.exceptions import (
 )
 from src.zamg.nwp import EXPECTED_UNITS, FORECAST_PARAMETERS
 from src.zamg.symbols import symbol_to_condition, symbol_to_text
-from src.zamg.zamg import ZamgData
+from src.zamg.zamg import DEFAULT_FORECAST_PARAMETERS, ZamgData
 
 API_HOST = "dataset.api.hub.geosphere.at"
 STATION_METADATA_PATH = "/v1/station/current/tawes-v1-10min/metadata"
@@ -284,6 +285,44 @@ async def test_properties_fail_2() -> None:
     zamg = ZamgData(session=TimeoutSession())
     with pytest.raises(ZamgApiError):
         await zamg.zamg_stations()
+
+
+class _FailingSession:
+    """Session double whose get() raises the given exception."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    async def get(self, **_kwargs):
+        raise self.exc
+
+
+_REQUEST_ERRORS = [
+    pytest.param(asyncio.TimeoutError(), id="timeout"),
+    pytest.param(ServerDisconnectedError(), id="server-disconnected"),
+    pytest.param(aiohttp.ClientPayloadError(), id="client-error"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", _REQUEST_ERRORS)
+async def test_zamg_stations_request_errors(exc) -> None:
+    """Test every request failure while getting stations raises ZamgApiError."""
+
+    zamg = ZamgData(session=_FailingSession(exc))
+    with pytest.raises(ZamgApiError):
+        await zamg.zamg_stations()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc", _REQUEST_ERRORS)
+async def test_update_request_errors(exc) -> None:
+    """Test every request failure in update raises ZamgApiError."""
+
+    zamg = ZamgData("11240", session=_FailingSession(exc))
+    zamg.station_parameters = "TL"
+    with pytest.raises(ZamgApiError):
+        await zamg.update()
 
 
 @pytest.mark.asyncio
@@ -723,14 +762,91 @@ async def test_get_forecast_missing_values(aresponses) -> None:
 
 @pytest.mark.asyncio
 async def test_get_forecast_missing_precipitation(aresponses) -> None:
-    """Test a missing precipitation value raises ZamgNoDataError."""
+    """Test a missing precipitation value only makes the rain values unknown."""
     payload = _nwp_payload()
     payload["features"][0]["properties"]["parameters"]["tp"]["data"][1] = None
+    aresponses.add(API_HOST, FORECAST_PATH, "GET", response=payload, repeat=2)
+
+    async with ZamgData() as zamg:
+        current = await zamg.get_forecast("47.0,15.5", current_only=True)
+        zamg._timestamp_forecast = None
+        forecast = await zamg.get_forecast("47.0,15.5")
+
+    assert current["t2m"] == 11.0
+    assert current["wind_speed"] == 19.4
+    assert current["rr_acc"] is None
+    assert current["rain"] is None
+    parameters = forecast["features"][0]["properties"]["parameters"]
+    assert parameters["t2m"]["data"] == [11.0, 12.0]
+    assert parameters["rain"]["data"] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_get_forecast_missing_wind(aresponses) -> None:
+    """Test a missing wind component only makes that wind speed unknown."""
+    payload = _nwp_payload()
+    payload["features"][0]["properties"]["parameters"]["10u"]["data"][1] = None
     aresponses.add(API_HOST, FORECAST_PATH, "GET", response=payload)
 
     async with ZamgData() as zamg:
-        with pytest.raises(ZamgNoDataError):
-            await zamg.get_forecast("47.0,15.5", current_only=True)
+        forecast = await zamg.get_forecast("47.0,15.5")
+
+    parameters = forecast["features"][0]["properties"]["parameters"]
+    assert parameters["wind_speed"]["data"] == [None, 24.1]
+    assert parameters["rain"]["data"] == [0.4, 0.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_only", [False, True])
+async def test_get_forecast_custom_parameters(aresponses, current_only) -> None:
+    """Test a parameter selection without rain or wind inputs still works."""
+    aresponses.add(API_HOST, FORECAST_PATH, "GET", response=_nwp_payload())
+
+    async with ZamgData() as zamg:
+        zamg.set_forecast_parameters(["t2m", "sy"])
+        result = await zamg.get_forecast("47.0,15.5", current_only=current_only)
+
+    if current_only:
+        assert result["t2m"] == 11.0
+        assert result["condition"] == "sunny"
+        for key in ("rh2m", "rr_acc", "rain", "wind_speed"):
+            assert key not in result
+    else:
+        parameters = result["features"][0]["properties"]["parameters"]
+        assert parameters["t2m"]["data"] == [11.0, 12.0]
+        assert parameters["condition"]["data"] == ["sunny", "partlycloudy"]
+        assert "rain" not in parameters
+        assert "wind_speed" not in parameters
+
+
+@pytest.mark.asyncio
+async def test_get_forecast_cache_per_location(aresponses) -> None:
+    """Test the 5-minute cache only serves the location it was fetched for."""
+    aresponses.add(API_HOST, FORECAST_PATH, "GET", response=_nwp_payload(), repeat=2)
+
+    async with ZamgData() as zamg:
+        await zamg.get_forecast("47.0,15.5")
+        await zamg.get_forecast("47.0,15.5")
+        assert len(aresponses.history) == 1
+        await zamg.get_forecast("48.2,16.4")
+
+    assert len(aresponses.history) == 2
+    assert aresponses.history[-1].request.query["lat_lon"] == "48.2,16.4"
+
+
+@pytest.mark.asyncio
+async def test_get_forecast_cache_per_parameters(aresponses) -> None:
+    """Test changing the forecast parameters bypasses the 5-minute cache."""
+    aresponses.add(API_HOST, FORECAST_PATH, "GET", response=_nwp_payload(), repeat=2)
+
+    async with ZamgData() as zamg:
+        zamg.set_forecast_parameters(["t2m"])
+        await zamg.get_forecast("47.0,15.5")
+        zamg.set_forecast_parameters(["t2m", "rh2m"])
+        result = await zamg.get_forecast("47.0,15.5")
+
+    assert len(aresponses.history) == 2
+    assert "rh2m" in result["features"][0]["properties"]["parameters"]
 
 
 @pytest.mark.asyncio
@@ -831,6 +947,7 @@ async def test_get_forecast_trims_past_data() -> None:
         zamg.data_forecast = _forecast_payload()
         timestamps = zamg.data_forecast["timestamps"]
         zamg._timestamp_forecast = zamg.data_forecast["reference_time"]
+        zamg._forecast_cache_key = ("46.99,15.499", DEFAULT_FORECAST_PARAMETERS)
 
         result = await zamg.get_forecast("46.99,15.499", current_only=False)
 

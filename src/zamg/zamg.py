@@ -1,17 +1,13 @@
 """GeoSphere Austria Weather Data Client."""  # fmt: skip
 from __future__ import annotations
 
+import asyncio
 import json
 import zoneinfo
 from datetime import datetime, timedelta
 from sys import version_info
 
 import aiohttp
-from aiohttp.client_exceptions import (
-    ClientConnectorError,
-    ServerDisconnectedError,
-    ServerTimeoutError,
-)
 from aiohttp.hdrs import USER_AGENT
 
 from . import __version__
@@ -31,6 +27,8 @@ else:
 
 CLIENT_AGENT = f"Python/{version_info[0]}.{version_info[1]} +https://github.com/killer0071234/python-zamg python-zamg/{__version__}"
 DEFAULT_FORECAST_PARAMETERS = "t2m,rr_acc,u10m,v10m,tcc,sy,rh2m"
+CURRENT_FORECAST_PARAMETERS = ("t2m", "rh2m", "u10m", "v10m", "tcc", "sy", "rr_acc")
+"""Parameters get_forecast_current() returns by default, if available."""
 LEGACY_FORECAST_PARAMETERS = {
     "cape": (
         "convective_available_potential_energy",
@@ -86,6 +84,8 @@ class ZamgData:
     _all_forecast_parameters: str | None = None
     """Comma separated list of all possible forecast parameters."""
     _stations: tuple | None = None
+    _forecast_cache_key: tuple[str, str] | None = None
+    """(lat_lon, forecast parameters) of the cached forecast."""
 
     def __init__(
         self,
@@ -101,19 +101,14 @@ class ZamgData:
     def get_forecast_current(
         self,
         forecast_data: dict | None = None,
-        parameters: tuple[str, ...] = (
-            "t2m",
-            "rh2m",
-            "u10m",
-            "v10m",
-            "tcc",
-            "sy",
-            "rr_acc",
-        ),
+        parameters: tuple[str, ...] | None = None,
     ) -> dict:
         """Return selected forecast parameters for the current/next timestamp.
 
         If there is no timestamp equal to "now", the next available one is used.
+        Without parameters, those of CURRENT_FORECAST_PARAMETERS that the
+        forecast contains are returned. Hourly rain and wind speed are only
+        derived when their source parameters are in the forecast.
         """
         try:
             data = forecast_data if forecast_data is not None else self.data_forecast
@@ -141,23 +136,25 @@ class ZamgData:
                 "reference_time": data.get("reference_time"),
                 "timestamp": timestamps[index],
             }
+            if parameters is None:
+                parameters = tuple(
+                    parameter
+                    for parameter in CURRENT_FORECAST_PARAMETERS
+                    if parameter in forecast_parameters
+                )
             for parameter in parameters:
                 result[parameter] = forecast_parameters[parameter]["data"][index]
 
-            # Derive hourly rain from accumulated precipitation.
-            prev_index = max(index - 1, 0)
-            rr_acc = forecast_parameters["rr_acc"]["data"][index]
-            rr_acc_prev = forecast_parameters["rr_acc"]["data"][prev_index]
-            result["rr_acc_prev"] = rr_acc_prev
-            rain = round(rr_acc - rr_acc_prev, 3)
-            result["rain"] = rain if rain >= 0 else rr_acc
-            # Calculate wind speed from u10m and v10m components.
-            u10m = forecast_parameters["u10m"]["data"][index]
-            v10m = forecast_parameters["v10m"]["data"][index]
-            wind_speed = round(
-                (u10m**2 + v10m**2) ** 0.5 * 3.6, 1
-            )  # Convert from m/s to km/h
-            result["wind_speed"] = wind_speed
+            if "rr_acc" in forecast_parameters:
+                rr_acc_data = forecast_parameters["rr_acc"]["data"]
+                rr_acc_prev = rr_acc_data[max(index - 1, 0)]
+                result["rr_acc_prev"] = rr_acc_prev
+                result["rain"] = _hourly_rain(rr_acc_data[index], rr_acc_prev)
+            if "u10m" in forecast_parameters and "v10m" in forecast_parameters:
+                result["wind_speed"] = _wind_speed(
+                    forecast_parameters["u10m"]["data"][index],
+                    forecast_parameters["v10m"]["data"][index],
+                )
             # Translate the weather symbol into a description and condition.
             if "sy" in forecast_parameters:
                 symbol = forecast_parameters["sy"]["data"][index]
@@ -206,31 +203,28 @@ class ZamgData:
                     trimmed_parameters[parameter_name] = trimmed_parameter_values
 
                 # Derive rain and wind_speed for each remaining forecast step.
-                rr_acc_data = parameters["rr_acc"]["data"]
-                rain_data = []
-                for idx in range(index, len(rr_acc_data)):
-                    prev_idx = max(idx - 1, 0)
-                    rr_acc = rr_acc_data[idx]
-                    rr_acc_prev = rr_acc_data[prev_idx]
-                    rain = round(rr_acc - rr_acc_prev, 3)
-                    rain_data.append(rain if rain >= 0 else rr_acc)
-                trimmed_parameters["rain"] = {
-                    "name": "hourly rain",
-                    "unit": "kg m-2",
-                    "data": rain_data,
-                }
+                if "rr_acc" in parameters:
+                    rr_acc_data = parameters["rr_acc"]["data"]
+                    trimmed_parameters["rain"] = {
+                        "name": "hourly rain",
+                        "unit": "kg m-2",
+                        "data": [
+                            _hourly_rain(rr_acc_data[idx], rr_acc_data[max(idx - 1, 0)])
+                            for idx in range(index, len(rr_acc_data))
+                        ],
+                    }
 
-                u10m_data = parameters["u10m"]["data"]
-                v10m_data = parameters["v10m"]["data"]
-                wind_speed_data = [
-                    round((u10m_data[idx] ** 2 + v10m_data[idx] ** 2) ** 0.5 * 3.6, 1)
-                    for idx in range(index, len(u10m_data))
-                ]
-                trimmed_parameters["wind_speed"] = {
-                    "name": "10m wind speed",
-                    "unit": "km h-1",
-                    "data": wind_speed_data,
-                }
+                if "u10m" in parameters and "v10m" in parameters:
+                    u10m_data = parameters["u10m"]["data"]
+                    v10m_data = parameters["v10m"]["data"]
+                    trimmed_parameters["wind_speed"] = {
+                        "name": "10m wind speed",
+                        "unit": "km h-1",
+                        "data": [
+                            _wind_speed(u10m_data[idx], v10m_data[idx])
+                            for idx in range(index, len(u10m_data))
+                        ],
+                    }
 
                 # Translate the weather symbol into descriptions and conditions.
                 if "sy" in parameters:
@@ -326,11 +320,7 @@ class ZamgData:
                 self._stations = stations
                 return stations
 
-        except (
-            ClientConnectorError,
-            ServerTimeoutError,
-            ServerDisconnectedError,
-        ) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise ZamgApiError(exc) from exc
         except ValueError as exc:
             raise ZamgNoDataError(exc) from exc
@@ -491,7 +481,7 @@ class ZamgData:
 
                 return self.data
             raise ZamgApiError(f"Got status {response.status} from GeoSphere Austria")
-        except (ClientConnectorError, ServerTimeoutError, ZamgApiError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, ZamgApiError) as exc:
             raise ZamgApiError(exc) from exc
         except (TypeError, ValueError, KeyError) as exc:
             raise ZamgNoDataError(exc) from exc
@@ -504,19 +494,25 @@ class ZamgData:
         GeoSphere Austria discontinued NWP v1, so the data is read from NWP v2
         with NwpClient and converted to the v1 parameter names, units, and
         dictionary shape. New code should use NwpClient directly.
+
+        A forecast is reused for 5 minutes for the same location and
+        forecast parameters.
         """
-        if self.last_forecast_update and (
-            self.last_forecast_update + timedelta(minutes=5)
+        if lat_lon is None:
+            station_lat, station_lon = self.get_station_location
+            lat_lon = f"{station_lat},{station_lon}"
+        parameters = self.forecast_parameters or DEFAULT_FORECAST_PARAMETERS
+        cache_key = (lat_lon, parameters)
+
+        if (
+            self.last_forecast_update
+            and self._forecast_cache_key == cache_key
+            and self.last_forecast_update + timedelta(minutes=5)
             > datetime.now(zoneinfo.ZoneInfo("UTC"))
         ):
             if current_only:
                 return self.get_forecast_current()
-            return (
-                self._get_forecast_from_now()
-            )  # Not time to update yet; we are just reading every 5 minutes
-        if lat_lon is None:
-            station_lat, station_lon = self.get_station_location
-            lat_lon = f"{station_lat},{station_lon}"
+            return self._get_forecast_from_now()
 
         if self.session is None:
             self.session = aiohttp.client.ClientSession()
@@ -531,15 +527,13 @@ class ZamgData:
         except ValueError as exc:
             raise ZamgApiError(exc) from exc
 
-        self.data_forecast = _legacy_forecast_data(
-            forecast,
-            (self.forecast_parameters or DEFAULT_FORECAST_PARAMETERS).split(","),
-        )
+        self.data_forecast = _legacy_forecast_data(forecast, parameters.split(","))
         self._timestamp_forecast = (
             datetime.now(zoneinfo.ZoneInfo("UTC"))
             .replace(second=0, microsecond=0)
             .strftime("%Y-%m-%dT%H:%M%z")
         )
+        self._forecast_cache_key = cache_key
         if current_only:
             return self.get_forecast_current()
         return self._get_forecast_from_now()
@@ -605,6 +599,21 @@ def _legacy_forecast_data(forecast: NwpForecast, parameters: list[str]) -> dict:
         ],
         "datapoints": len(legacy_parameters) * len(timestamps),
     }
+
+
+def _hourly_rain(rr_acc: float | None, rr_acc_prev: float | None) -> float | None:
+    """Return the rain of one step from two accumulated values, or None."""
+    if rr_acc is None or rr_acc_prev is None:
+        return None
+    rain = round(rr_acc - rr_acc_prev, 3)
+    return rain if rain >= 0 else rr_acc
+
+
+def _wind_speed(u10m: float | None, v10m: float | None) -> float | None:
+    """Return the wind speed in km/h from its m/s components, or None."""
+    if u10m is None or v10m is None:
+        return None
+    return round((u10m**2 + v10m**2) ** 0.5 * 3.6, 1)
 
 
 def _accumulate(values: list[float | None]) -> list[float | None]:
