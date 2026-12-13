@@ -176,6 +176,13 @@ The NWP v1 parameters `cin`, `grad`, `mnt2m`, `mxt2m`, `sp`, `ugust`, and
 `vgust` have no NWP v2 equivalent and are left out. The values come from a
 different model grid (1 km), so they differ from the former NWP v1 values.
 
+A missing value in the API response makes only the affected values `None`: a
+missing precipitation value makes that and all later `rr_acc` sums and `rain`
+values `None`, and a missing wind component makes that `wind_speed` `None`.
+`rain` is only derived when `rr_acc` is a forecast parameter, and `wind_speed`
+only when `u10m` and `v10m` are. A forecast is reused for 5 minutes for the same
+location and forecast parameters.
+
 Simple usage example to fetch weather forecast for a specific location.
 
 ```python
