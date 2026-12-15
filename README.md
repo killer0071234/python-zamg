@@ -140,8 +140,6 @@ async def main():
     """Sample of getting data"""
     try:
         async with zamg.ZamgData() as zamg_instance:
-            # option to disable verify of ssl check
-            zamg_instance.verify_ssl = False
             # trying to read GeoSphere Austria station id of the closest station
             data = await zamg_instance.closest_station(46.99, 15.499)
             # set closest station as default one to read
@@ -219,8 +217,6 @@ async def main():
     """Sample of getting data"""
     try:
         async with zamg.zamg.ZamgData() as zamg_instance:
-            # option to disable verify of ssl check
-            zamg_instance.verify_ssl = False
             # trying to read GeoSphere Austria station id of the closest station
             data = await zamg_instance.closest_station(46.99, 15.499)
             # set closest station as default one to read
