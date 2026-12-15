@@ -116,8 +116,8 @@ SYMBOL_CONDITION: dict[int, str] = {
 }
 """Symbol codes mapped to Home Assistant weather condition strings.
 
-A consumer has to change "sunny" to "clear-night" at nighttime itself,
-as this library does not know the position of the sun.
+The symbols do not distinguish day and night. Pass ``is_daytime`` to
+``symbol_to_condition`` to get "clear-night" instead of "sunny" at night.
 """
 
 
@@ -139,11 +139,16 @@ def symbol_to_text(symbol: float | int | None, lang: str = "en") -> str | None:
     return text.get(int(round(symbol)))
 
 
-def symbol_to_condition(symbol: float | int | None) -> str | None:
+def symbol_to_condition(
+    symbol: float | int | None, is_daytime: bool | None = None
+) -> str | None:
     """Translate a weather symbol code into a Home Assistant weather condition.
 
     Args:
         symbol: The numeric weather symbol code (``sy`` parameter).
+        is_daytime: False to return "clear-night" instead of "sunny", for
+            example from ``NwpForecast.is_daytime()``. True or None keeps
+            "sunny".
 
     Returns:
         The Home Assistant weather condition string,
@@ -151,4 +156,7 @@ def symbol_to_condition(symbol: float | int | None) -> str | None:
     """
     if symbol is None:
         return None
-    return SYMBOL_CONDITION.get(int(round(symbol)))
+    condition = SYMBOL_CONDITION.get(int(round(symbol)))
+    if condition == "sunny" and is_daytime is False:
+        return "clear-night"
+    return condition

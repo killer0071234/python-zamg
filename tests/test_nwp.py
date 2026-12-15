@@ -554,3 +554,78 @@ def test_current_record_requires_aware_time() -> None:
 
     with pytest.raises(ValueError, match="timezone-aware"):
         forecast.current_record(datetime(2026, 9, 26, 4, 30))
+
+
+def make_forecast(*radiations: float | None) -> NwpForecast:
+    """Return a forecast with hourly records and the given global radiation."""
+    start = datetime.fromisoformat("2026-12-16T05:00+00:00")
+    return NwpForecast(
+        reference_time=start,
+        requested_latitude=47.0,
+        requested_longitude=15.4,
+        resolved_latitude=47.0,
+        resolved_longitude=15.4,
+        records=tuple(
+            make_record(
+                valid_time=start + timedelta(hours=index),
+                surface_global_radiation=radiation,
+            )
+            for index, radiation in enumerate(radiations)
+        ),
+    )
+
+
+def test_is_daytime_uses_the_next_record() -> None:
+    """Test the hour is described by the radiation of the record after it."""
+    # Values of a real forecast for Graz around sunrise: the sun rises at
+    # about 06:45 UTC, so the hour from 06:00 already has radiation.
+    forecast = make_forecast(0.0, 0.0, 1.9, 51.9)
+
+    assert [forecast.is_daytime(record) for record in forecast.records] == [
+        False,
+        True,
+        True,
+        None,
+    ]
+
+
+def test_is_daytime_after_sunset() -> None:
+    """Test the hour after sunset is night although its record has radiation."""
+    # Around sunset at about 15:05 UTC: the 16:00 record still averages the
+    # last minutes of sunshine between 15:00 and 16:00.
+    forecast = make_forecast(148.8, 51.4, 0.1, 0.0)
+
+    assert [forecast.is_daytime(record) for record in forecast.records] == [
+        True,
+        True,
+        False,
+        None,
+    ]
+
+
+def test_is_daytime_missing_radiation() -> None:
+    """Test missing radiation makes day or night unknown."""
+    forecast = make_forecast(0.0, None)
+
+    assert forecast.is_daytime(forecast.records[0]) is None
+
+
+def test_is_daytime_needs_the_following_hour() -> None:
+    """Test a gap in the records makes day or night unknown."""
+    forecast = make_forecast(0.0, 50.0)
+    gap = NwpForecast(
+        reference_time=forecast.reference_time,
+        requested_latitude=forecast.requested_latitude,
+        requested_longitude=forecast.requested_longitude,
+        resolved_latitude=forecast.resolved_latitude,
+        resolved_longitude=forecast.resolved_longitude,
+        records=(
+            forecast.records[0],
+            make_record(
+                valid_time=forecast.records[0].valid_time + timedelta(hours=2),
+                surface_global_radiation=50.0,
+            ),
+        ),
+    )
+
+    assert gap.is_daytime(gap.records[0]) is None
