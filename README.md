@@ -84,9 +84,30 @@ units:
 | `tcc`         | `cloud_cover`                           | percent                                                  |
 | `tp`          | `precipitation`                         | kg/m², total liquid and solid precipitation per interval |
 
-The client does not combine precipitation values, calculate wind speed or
-bearing, or interpret provider codes. Consumers can choose which raw fields to
-use.
+The client does not combine precipitation values or interpret provider codes.
+Consumers can choose which raw fields to use.
+
+Each record also derives two values from the wind components:
+
+- `wind_speed`: wind speed in m/s.
+- `wind_bearing`: the direction the wind blows from, in degrees clockwise from
+  north (0 = north, 90 = east). It is `None` when the air is calm.
+
+Both are `None` when a wind component is missing.
+
+`NwpForecast.current_record(now)` returns the record for the hour that contains
+`now`, which defaults to the current time and must be timezone-aware. Between
+13:00 and 14:00 that is the 13:00 record. It returns `None` when `now` is before
+the first record or at least one hour after the last one. Values that cover an
+interval (`wind_gust`, `rainfall`, `snowfall`, `sunshine_duration`,
+`precipitation`) belong to the hour that ends at the record's time, so for the
+hour in progress they are in the record after the current one.
+
+```python
+record = forecast.current_record()
+if record is not None:
+    print(record.temperature, record.wind_speed, record.wind_bearing)
+```
 
 Meteorological values may be `None` when the API reports missing data. Both the
 requested coordinates and the resolved model-grid coordinates are available on

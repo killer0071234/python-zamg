@@ -6,7 +6,7 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from numbers import Real
 from sys import version_info
 from typing import Any
@@ -61,6 +61,7 @@ EXPECTED_UNITS = {
     "tcc": "%",
     "tp": "kg m-2",
 }
+FORECAST_INTERVAL = timedelta(hours=1)
 CLIENT_AGENT = (
     f"Python/{version_info[0]}.{version_info[1]} "
     f"+https://github.com/killer0071234/python-zamg python-zamg/{__version__}"
@@ -89,6 +90,33 @@ class NwpForecastRecord:
     cloud_cover: float | None
     precipitation: float | None
 
+    @property
+    def wind_speed(self) -> float | None:
+        """Return the wind speed in m/s from the wind components.
+
+        Returns None when a wind component is missing.
+        """
+        if self.wind_u is None or self.wind_v is None:
+            return None
+        return math.hypot(self.wind_u, self.wind_v)
+
+    @property
+    def wind_bearing(self) -> float | None:
+        """Return the meteorological wind direction in degrees.
+
+        This is the direction the wind blows from, clockwise from north
+        (0 = north, 90 = east), in the range 0 to below 360. Returns None
+        when a wind component is missing or the air is calm, because calm
+        air has no direction.
+        """
+        if self.wind_u is None or self.wind_v is None:
+            return None
+        if self.wind_u == 0 and self.wind_v == 0:
+            return None
+        bearing = math.degrees(math.atan2(-self.wind_u, -self.wind_v)) % 360.0
+        # A tiny negative angle rounds up to 360 in the modulo above.
+        return 0.0 if bearing >= 360.0 else bearing
+
 
 @dataclass(frozen=True)
 class NwpForecast:
@@ -100,6 +128,28 @@ class NwpForecast:
     resolved_latitude: float
     resolved_longitude: float
     records: tuple[NwpForecastRecord, ...]
+
+    def current_record(self, now: datetime | None = None) -> NwpForecastRecord | None:
+        """Return the record for the hour that contains ``now``.
+
+        This is the latest record whose ``valid_time`` is at or before
+        ``now``, so between 13:00 and 14:00 it is the 13:00 record. Returns
+        None when ``now`` is before the first record or at least one hour
+        after the last one. ``now`` defaults to the current time and must be
+        timezone-aware.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        elif now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        current = None
+        for record in self.records:
+            if record.valid_time > now:
+                break
+            current = record
+        if current is None or now >= current.valid_time + FORECAST_INTERVAL:
+            return None
+        return current
 
 
 class NwpClient:

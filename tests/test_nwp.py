@@ -6,7 +6,7 @@ import json
 import math
 import pathlib
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 import aiohttp
@@ -79,8 +79,6 @@ async def test_get_forecast_parses_native_v2_data(aresponses, nwp_payload) -> No
     assert record.symbol == 3.0
     assert record.cloud_cover == 100.0
     assert record.precipitation == 0.006
-    assert not hasattr(record, "wind_speed")
-    assert not hasattr(record, "wind_bearing")
     assert not hasattr(record, "symbol_text")
     assert not hasattr(record, "condition")
 
@@ -429,3 +427,130 @@ async def test_owned_session_is_closed(aresponses, nwp_payload) -> None:
     assert owned_session.closed
     assert client.session is None
     await client.close()
+
+
+def make_record(**values) -> NwpForecastRecord:
+    """Return a record with all values None except the given ones."""
+    fields = {
+        name: None
+        for name in NwpForecastRecord.__dataclass_fields__
+        if name != "valid_time"
+    }
+    fields.update(values)
+    fields.setdefault("valid_time", datetime.fromisoformat("2026-09-26T04:00+00:00"))
+    return NwpForecastRecord(**fields)
+
+
+@pytest.mark.asyncio
+async def test_wind_from_parsed_components(aresponses, nwp_payload) -> None:
+    """Test wind speed and bearing are derived from the parsed components."""
+    add_forecast_response(aresponses, nwp_payload)
+
+    async with NwpClient() as client:
+        forecast = await client.get_forecast(latitude=47.5, longitude=14.0)
+
+    # The fixture's wind blows from north, east, south and west.
+    assert [record.wind_bearing for record in forecast.records] == [
+        0.0,
+        90.0,
+        180.0,
+        270.0,
+    ]
+    assert [record.wind_speed for record in forecast.records] == [1.0] * 4
+
+
+@pytest.mark.parametrize(
+    ("wind_u", "wind_v", "speed", "bearing"),
+    [
+        (3.0, 4.0, 5.0, 216.86989764584402),
+        (-2.0, -2.0, 2.8284271247461903, 45.0),
+        (2.0, -2.0, 2.8284271247461903, 315.0),
+        (-0.0, -1.0, 1.0, 0.0),
+        (1e-17, -1.0, 1.0, 0.0),
+    ],
+)
+def test_wind_speed_and_bearing(wind_u, wind_v, speed, bearing) -> None:
+    """Test wind speed and meteorological bearing from the components."""
+    record = make_record(wind_u=wind_u, wind_v=wind_v)
+
+    assert record.wind_speed == pytest.approx(speed)
+    assert record.wind_bearing == pytest.approx(bearing)
+    assert 0.0 <= record.wind_bearing < 360.0
+
+
+@pytest.mark.parametrize(("wind_u", "wind_v"), [(None, 1.0), (1.0, None), (None, None)])
+def test_wind_with_missing_component(wind_u, wind_v) -> None:
+    """Test a missing component makes wind speed and bearing unknown."""
+    record = make_record(wind_u=wind_u, wind_v=wind_v)
+
+    assert record.wind_speed is None
+    assert record.wind_bearing is None
+
+
+def test_calm_wind_has_no_bearing() -> None:
+    """Test calm air has a speed of zero and no bearing."""
+    record = make_record(wind_u=0.0, wind_v=-0.0)
+
+    assert record.wind_speed == 0.0
+    assert record.wind_bearing is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("now", "expected_index"),
+    [
+        ("2026-09-26T03:59:59+00:00", None),
+        ("2026-09-26T04:00+00:00", 0),
+        ("2026-09-26T05:30+00:00", 1),
+        ("2026-09-26T07:30+02:00", 1),
+        ("2026-09-26T06:59:59+00:00", 2),
+        ("2026-09-26T07:59:59+00:00", 3),
+        ("2026-09-26T08:00+00:00", None),
+    ],
+)
+async def test_current_record(aresponses, nwp_payload, now, expected_index) -> None:
+    """Test the record for the hour in progress is returned."""
+    add_forecast_response(aresponses, nwp_payload)
+
+    async with NwpClient() as client:
+        forecast = await client.get_forecast(latitude=47.5, longitude=14.0)
+
+    record = forecast.current_record(datetime.fromisoformat(now))
+    if expected_index is None:
+        assert record is None
+    else:
+        assert record is forecast.records[expected_index]
+
+
+def test_current_record_defaults_to_now() -> None:
+    """Test the current time is used when none is given."""
+    valid_time = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+    records = tuple(
+        make_record(valid_time=valid_time + timedelta(hours=offset))
+        for offset in (-1, 0, 1)
+    )
+    forecast = NwpForecast(
+        reference_time=valid_time,
+        requested_latitude=47.5,
+        requested_longitude=14.0,
+        resolved_latitude=47.5,
+        resolved_longitude=14.0,
+        records=records,
+    )
+
+    assert forecast.current_record() is records[1]
+
+
+def test_current_record_requires_aware_time() -> None:
+    """Test a naive time is rejected instead of compared."""
+    forecast = NwpForecast(
+        reference_time=datetime.fromisoformat("2026-09-26T00:00+00:00"),
+        requested_latitude=47.5,
+        requested_longitude=14.0,
+        resolved_latitude=47.5,
+        resolved_longitude=14.0,
+        records=(make_record(),),
+    )
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        forecast.current_record(datetime(2026, 9, 26, 4, 30))
