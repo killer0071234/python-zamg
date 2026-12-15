@@ -140,8 +140,6 @@ async def main():
     """Sample of getting data"""
     try:
         async with zamg.ZamgData() as zamg_instance:
-            # option to disable verify of ssl check
-            zamg_instance.verify_ssl = False
             # trying to read GeoSphere Austria station id of the closest station
             data = await zamg_instance.closest_station(46.99, 15.499)
             # set closest station as default one to read
@@ -219,8 +217,6 @@ async def main():
     """Sample of getting data"""
     try:
         async with zamg.zamg.ZamgData() as zamg_instance:
-            # option to disable verify of ssl check
-            zamg_instance.verify_ssl = False
             # trying to read GeoSphere Austria station id of the closest station
             data = await zamg_instance.closest_station(46.99, 15.499)
             # set closest station as default one to read
@@ -244,9 +240,11 @@ if __name__ == "__main__":
 ```
 
 The forecast contains the GeoSphere Austria weather symbol (`sy` parameter)
-as a numeric code. It is automatically translated into a textual description
-(`sy_text`) and a [Home Assistant weather condition](https://www.home-assistant.io/integrations/weather/#condition-mapping)
-(`condition`). The translation helpers can also be used directly:
+as a numeric code. In the legacy forecast it is automatically translated into a
+textual description (`sy_text`) and a [Home Assistant weather condition](https://www.home-assistant.io/integrations/weather/#condition-mapping)
+(`condition`). `NwpClient` records only carry the numeric code in
+`NwpForecastRecord.symbol`; translate it yourself with `symbol_to_text` and
+`symbol_to_condition`:
 
 ```python
 from zamg import symbol_to_condition, symbol_to_text
