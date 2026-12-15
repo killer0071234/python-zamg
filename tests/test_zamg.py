@@ -1012,6 +1012,24 @@ def test_symbol_to_condition() -> None:
     assert symbol_to_condition(33) is None
 
 
+@pytest.mark.parametrize(
+    ("symbol", "is_daytime", "expected"),
+    [
+        (1, False, "clear-night"),
+        (2, False, "clear-night"),
+        (1, True, "sunny"),
+        (1, None, "sunny"),
+        (3, False, "partlycloudy"),
+        (8, False, "rainy"),
+        (None, False, None),
+        (33, False, None),
+    ],
+)
+def test_symbol_to_condition_at_night(symbol, is_daytime, expected) -> None:
+    """Test clear skies are "clear-night" only when it is known to be night."""
+    assert symbol_to_condition(symbol, is_daytime=is_daytime) == expected
+
+
 @pytest.fixture(autouse=True)
 def fix_strict_requests(aresponses):
     """Fail tests that send unmocked requests or leave mocked routes unused."""

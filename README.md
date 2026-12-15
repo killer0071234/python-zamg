@@ -254,6 +254,26 @@ print(symbol_to_text(3, lang="de"))  # "Wolkig"
 print(symbol_to_condition(3))  # "partlycloudy"
 ```
 
+The symbols do not distinguish day and night, so clear skies map to `sunny`.
+`NwpForecast.is_daytime(record)` tells whether the sun shines in the hour that
+starts at a record, based on the global radiation (`ssrd`) that GeoSphere
+Austria forecasts: the hour is daytime when the radiation is above 0, and night
+when it is 0. The radiation of a record is the mean of the hour that ends at its
+time, so the result comes from the record one hour later. It is `None` when
+there is no such record or its radiation is missing. Pass it to
+`symbol_to_condition` to get `clear-night` instead of `sunny` at night:
+
+```python
+record = forecast.current_record()
+if record is not None:
+    condition = symbol_to_condition(
+        record.symbol, is_daytime=forecast.is_daytime(record)
+    )
+```
+
+The hours with sunrise or sunset count as daytime when the sun is up for part
+of them. The legacy forecast keeps `sunny` at night.
+
 The official (German) symbol code list is documented in
 [Geosphere-Austria/dataset-api-docs#30](https://github.com/Geosphere-Austria/dataset-api-docs/issues/30).
 

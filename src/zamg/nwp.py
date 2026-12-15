@@ -151,6 +151,26 @@ class NwpForecast:
             return None
         return current
 
+    def is_daytime(self, record: NwpForecastRecord) -> bool | None:
+        """Return whether the sun shines in the hour that starts at the record.
+
+        The decision uses the global radiation (``ssrd``) forecast by
+        GeoSphere Austria: the hour is daytime when it is above 0, and
+        night when it is 0. The radiation of a record is the mean of the
+        hour that ends at its time, so the hour that starts at ``record``
+        is described by the next record. Returns None when there is no
+        record one hour later or its radiation is missing.
+        """
+        target = record.valid_time + FORECAST_INTERVAL
+        for candidate in self.records:
+            if candidate.valid_time == target:
+                if candidate.surface_global_radiation is None:
+                    return None
+                return candidate.surface_global_radiation > 0
+            if candidate.valid_time > target:
+                break
+        return None
+
 
 class NwpClient:
     """Asynchronous client for GeoSphere Austria NWP v2 forecasts."""
