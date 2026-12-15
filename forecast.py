@@ -12,8 +12,6 @@ async def main():
     """Sample of getting NWP forecast data."""
     try:
         async with NwpClient() as client:
-            # option to disable verify of ssl check
-            client.verify_ssl = False
             # get the hourly forecast for the model grid point closest to the coordinates
             forecast = await client.get_forecast(latitude=46.99, longitude=15.499)
 
