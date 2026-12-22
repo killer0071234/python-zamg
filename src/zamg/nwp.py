@@ -7,14 +7,18 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from numbers import Real
 from sys import version_info
 from typing import Any
 
 import aiohttp
-from aiohttp.hdrs import USER_AGENT
 
-from . import __version__
+from ._dataset import (
+    DatasetClient,
+    optional_number,
+    parse_datetime,
+    parse_rate_limit_reset,
+    validate_coordinate,
+)
 from .exceptions import ZamgApiError, ZamgNoDataError
 
 if version_info >= (3, 11):
@@ -62,10 +66,6 @@ EXPECTED_UNITS = {
     "tp": "kg m-2",
 }
 FORECAST_INTERVAL = timedelta(hours=1)
-CLIENT_AGENT = (
-    f"Python/{version_info[0]}.{version_info[1]} "
-    f"+https://github.com/killer0071234/python-zamg python-zamg/{__version__}"
-)
 
 
 @dataclass(frozen=True)
@@ -172,24 +172,13 @@ class NwpForecast:
         return None
 
 
-class NwpClient:
+class NwpClient(DatasetClient):
     """Asynchronous client for GeoSphere Austria NWP v2 forecasts."""
-
-    request_timeout: float = 8.0
-    verify_ssl: bool | None = None
-
-    def __init__(self, session: aiohttp.ClientSession | None = None) -> None:
-        """Initialize the NWP client."""
-        self.session = session
-        self._close_session = False
-        self.headers = {USER_AGENT: CLIENT_AGENT}
 
     async def get_forecast(self, *, latitude: float, longitude: float) -> NwpForecast:
         """Return an hourly forecast for the nearest model grid point."""
-        requested_latitude = _validate_coordinate(latitude, "latitude", -90.0, 90.0)
-        requested_longitude = _validate_coordinate(
-            longitude, "longitude", -180.0, 180.0
-        )
+        requested_latitude = validate_coordinate(latitude, "latitude", -90.0, 90.0)
+        requested_longitude = validate_coordinate(longitude, "longitude", -180.0, 180.0)
         session = self._get_session()
         request_options: dict[str, Any] = {
             "params": {
@@ -209,7 +198,7 @@ class NwpClient:
                         message = f"Got status {response.status} from GeoSphere Austria"
                         rate_limit_reset = None
                         if response.status == 429:
-                            rate_limit_reset = _parse_rate_limit_reset(
+                            rate_limit_reset = parse_rate_limit_reset(
                                 response.headers.get("ratelimit-reset")
                             )
                             if rate_limit_reset is not None:
@@ -235,56 +224,6 @@ class NwpClient:
             requested_longitude=requested_longitude,
         )
 
-    def _get_session(self) -> aiohttp.ClientSession:
-        """Return the injected session or lazily create an owned session."""
-        if self.session is None:
-            self.session = aiohttp.ClientSession()
-            self._close_session = True
-        return self.session
-
-    async def close(self) -> None:
-        """Close an internally created session."""
-        if self.session is not None and self._close_session:
-            await self.session.close()
-            self.session = None
-            self._close_session = False
-
-    async def __aenter__(self) -> NwpClient:
-        """Return the client as an asynchronous context manager."""
-        return self
-
-    async def __aexit__(self, *_exc_info: object) -> None:
-        """Close an internally created session on context exit."""
-        await self.close()
-
-
-def _validate_coordinate(
-    value: object, name: str, minimum: float, maximum: float
-) -> float:
-    """Validate and normalize a coordinate supplied by a caller."""
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError(f"{name} must be a real number")
-    try:
-        normalized = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"{name} must be between {minimum} and {maximum}") from exc
-    if not math.isfinite(normalized) or not minimum <= normalized <= maximum:
-        raise ValueError(f"{name} must be between {minimum} and {maximum}")
-    return normalized
-
-
-def _parse_rate_limit_reset(value: str | None) -> int | None:
-    """Parse a non-negative reset delay without masking an HTTP error."""
-    if value is None:
-        return None
-    normalized = value.strip()
-    if not normalized or not normalized.isascii() or not normalized.isdecimal():
-        return None
-    try:
-        return int(normalized)
-    except ValueError:
-        return None
-
 
 def _parse_forecast(
     payload: object, *, requested_latitude: float, requested_longitude: float
@@ -294,12 +233,12 @@ def _parse_forecast(
         if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
             raise ValueError("forecast response is not a FeatureCollection")
 
-        reference_time = _parse_datetime(payload["reference_time"], "reference_time")
+        reference_time = parse_datetime(payload["reference_time"], "reference_time")
         timestamps = payload["timestamps"]
         if not isinstance(timestamps, list) or not timestamps:
             raise ValueError("timestamps must be a non-empty array")
         valid_times = tuple(
-            _parse_datetime(value, "forecast timestamp") for value in timestamps
+            parse_datetime(value, "forecast timestamp") for value in timestamps
         )
         if any(
             current <= previous
@@ -341,10 +280,10 @@ def _parse_feature(
     coordinates = geometry["coordinates"]
     if not isinstance(coordinates, list) or len(coordinates) != 2:
         raise ValueError("forecast Point must contain longitude and latitude")
-    resolved_longitude = _validate_coordinate(
+    resolved_longitude = validate_coordinate(
         coordinates[0], "resolved longitude", -180.0, 180.0
     )
-    resolved_latitude = _validate_coordinate(
+    resolved_latitude = validate_coordinate(
         coordinates[1], "resolved latitude", -90.0, 90.0
     )
 
@@ -392,16 +331,6 @@ def _build_records(
     return tuple(records)
 
 
-def _parse_datetime(value: object, name: str) -> datetime:
-    """Parse and require a timezone-aware ISO timestamp."""
-    if not isinstance(value, str):
-        raise ValueError(f"{name} must be a string")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"{name} must include a timezone offset")
-    return parsed
-
-
 def _parse_parameter(
     parameters: dict[str, object], name: str, expected_length: int
 ) -> tuple[float | None, ...]:
@@ -414,19 +343,4 @@ def _parse_parameter(
     data = parameter.get("data")
     if not isinstance(data, list) or len(data) != expected_length:
         raise ValueError(f"parameter {name} data length does not match timestamps")
-    return tuple(_optional_number(value, name) for value in data)
-
-
-def _optional_number(value: object, name: str) -> float | None:
-    """Return a finite number or preserve an explicit null."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, Real):
-        raise ValueError(f"parameter {name} values must be numbers or null")
-    try:
-        parsed = float(value)
-    except OverflowError as exc:
-        raise ValueError(f"parameter {name} values must be finite") from exc
-    if not math.isfinite(parsed):
-        raise ValueError(f"parameter {name} values must be finite")
-    return parsed
+    return tuple(optional_number(value, name) for value in data)
