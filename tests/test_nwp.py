@@ -13,7 +13,7 @@ import aiohttp
 import pytest
 from aiohttp.client_exceptions import ServerDisconnectedError, ServerTimeoutError
 
-from src.zamg import NwpClient, NwpForecast, NwpForecastRecord
+from src.zamg import NwpClient, NwpForecast, NwpForecastRecord, __version__
 from src.zamg.exceptions import ZamgApiError, ZamgNoDataError
 from src.zamg.nwp import FORECAST_PARAMETERS
 
@@ -166,6 +166,35 @@ async def test_invalid_coordinates(latitude, longitude) -> None:
         await client.get_forecast(latitude=latitude, longitude=longitude)
 
     assert client.session is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("latitude", "longitude"), [(90.0, 180.0), (-90.0, -180.0)])
+async def test_coordinate_limits_are_valid(
+    aresponses, nwp_payload, latitude, longitude
+) -> None:
+    """Test coordinates exactly at the limits are accepted and requested."""
+    add_forecast_response(aresponses, nwp_payload)
+
+    async with NwpClient() as client:
+        forecast = await client.get_forecast(latitude=latitude, longitude=longitude)
+
+    assert forecast.requested_latitude == latitude
+    assert forecast.requested_longitude == longitude
+    request = aresponses.history[0].request
+    assert request.query["lat_lon"] == f"{latitude},{longitude}"
+
+
+@pytest.mark.asyncio
+async def test_user_agent_is_sent(aresponses, nwp_payload) -> None:
+    """Test requests identify the library and its version."""
+    add_forecast_response(aresponses, nwp_payload)
+
+    async with NwpClient() as client:
+        await client.get_forecast(latitude=47.5, longitude=14.0)
+
+    user_agent = aresponses.history[0].request.headers["User-Agent"]
+    assert user_agent.endswith(f" python-zamg/{__version__}")
 
 
 @pytest.mark.asyncio

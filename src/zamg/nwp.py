@@ -2,29 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from sys import version_info
-from typing import Any
 
-import aiohttp
-
-from ._dataset import (
-    DatasetClient,
-    optional_number,
-    parse_datetime,
-    parse_rate_limit_reset,
-    validate_coordinate,
-)
-from .exceptions import ZamgApiError, ZamgNoDataError
-
-if version_info >= (3, 11):
-    from asyncio import timeout
-else:
-    from async_timeout import timeout
+from ._dataset import DatasetClient, parse_forecast, validate_coordinate
 
 FORECAST_URL = (
     "https://dataset.api.hub.geosphere.at/v1/timeseries/forecast/nwp-v2-1h-1km"
@@ -179,125 +161,22 @@ class NwpClient(DatasetClient):
         """Return an hourly forecast for the nearest model grid point."""
         requested_latitude = validate_coordinate(latitude, "latitude", -90.0, 90.0)
         requested_longitude = validate_coordinate(longitude, "longitude", -180.0, 180.0)
-        session = self._get_session()
-        request_options: dict[str, Any] = {
-            "params": {
+        payload = await self._get_json(
+            FORECAST_URL,
+            {
                 "parameters": ",".join(FORECAST_PARAMETERS),
                 "lat_lon": f"{requested_latitude},{requested_longitude}",
             },
-            "headers": self.headers,
-        }
-        if self.verify_ssl is not None:
-            request_options["ssl"] = self.verify_ssl
-
-        try:
-            async with timeout(self.request_timeout):
-                async with session.get(FORECAST_URL, **request_options) as response:
-                    body = await response.read()
-                    if not 200 <= response.status < 300:
-                        message = f"Got status {response.status} from GeoSphere Austria"
-                        rate_limit_reset = None
-                        if response.status == 429:
-                            rate_limit_reset = parse_rate_limit_reset(
-                                response.headers.get("ratelimit-reset")
-                            )
-                            if rate_limit_reset is not None:
-                                message += (
-                                    f"; rate limit resets in {rate_limit_reset} seconds"
-                                )
-                        raise ZamgApiError(
-                            message,
-                            status_code=response.status,
-                            rate_limit_reset=rate_limit_reset,
-                        )
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise ZamgApiError(exc) from exc
-
-        try:
-            payload = json.loads(body)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ZamgNoDataError(exc) from exc
-
-        return _parse_forecast(
-            payload,
+        )
+        forecast = parse_forecast(payload, EXPECTED_UNITS)
+        return NwpForecast(
+            reference_time=forecast.reference_time,
             requested_latitude=requested_latitude,
             requested_longitude=requested_longitude,
+            resolved_latitude=forecast.resolved_latitude,
+            resolved_longitude=forecast.resolved_longitude,
+            records=_build_records(forecast.valid_times, forecast.parameter_values),
         )
-
-
-def _parse_forecast(
-    payload: object, *, requested_latitude: float, requested_longitude: float
-) -> NwpForecast:
-    """Parse a GeoSphere NWP v2 response into typed records."""
-    try:
-        if not isinstance(payload, dict) or payload.get("type") != "FeatureCollection":
-            raise ValueError("forecast response is not a FeatureCollection")
-
-        reference_time = parse_datetime(payload["reference_time"], "reference_time")
-        timestamps = payload["timestamps"]
-        if not isinstance(timestamps, list) or not timestamps:
-            raise ValueError("timestamps must be a non-empty array")
-        valid_times = tuple(
-            parse_datetime(value, "forecast timestamp") for value in timestamps
-        )
-        if any(
-            current <= previous
-            for previous, current in zip(valid_times, valid_times[1:])
-        ):
-            raise ValueError("forecast timestamps must be strictly increasing")
-
-        resolved_latitude, resolved_longitude, parameter_values = _parse_feature(
-            payload, len(valid_times)
-        )
-        records = _build_records(valid_times, parameter_values)
-    except (KeyError, TypeError, ValueError, IndexError) as exc:
-        raise ZamgNoDataError(exc) from exc
-
-    return NwpForecast(
-        reference_time=reference_time,
-        requested_latitude=requested_latitude,
-        requested_longitude=requested_longitude,
-        resolved_latitude=resolved_latitude,
-        resolved_longitude=resolved_longitude,
-        records=records,
-    )
-
-
-def _parse_feature(
-    payload: dict[str, object], expected_length: int
-) -> tuple[float, float, dict[str, tuple[float | None, ...]]]:
-    """Parse the single requested feature and its parameter arrays."""
-    features = payload["features"]
-    if not isinstance(features, list) or len(features) != 1:
-        raise ValueError("forecast response must contain exactly one feature")
-    feature = features[0]
-    if not isinstance(feature, dict):
-        raise ValueError("forecast feature must be an object")
-
-    geometry = feature["geometry"]
-    if not isinstance(geometry, dict) or geometry.get("type") != "Point":
-        raise ValueError("forecast geometry must be a Point")
-    coordinates = geometry["coordinates"]
-    if not isinstance(coordinates, list) or len(coordinates) != 2:
-        raise ValueError("forecast Point must contain longitude and latitude")
-    resolved_longitude = validate_coordinate(
-        coordinates[0], "resolved longitude", -180.0, 180.0
-    )
-    resolved_latitude = validate_coordinate(
-        coordinates[1], "resolved latitude", -90.0, 90.0
-    )
-
-    properties = feature["properties"]
-    if not isinstance(properties, dict):
-        raise ValueError("forecast properties must be an object")
-    parameters = properties["parameters"]
-    if not isinstance(parameters, dict):
-        raise ValueError("forecast parameters must be an object")
-    parameter_values = {
-        name: _parse_parameter(parameters, name, expected_length)
-        for name in FORECAST_PARAMETERS
-    }
-    return resolved_latitude, resolved_longitude, parameter_values
 
 
 def _build_records(
@@ -329,18 +208,3 @@ def _build_records(
             )
         )
     return tuple(records)
-
-
-def _parse_parameter(
-    parameters: dict[str, object], name: str, expected_length: int
-) -> tuple[float | None, ...]:
-    """Validate one required parameter and return normalized values."""
-    parameter = parameters[name]
-    if not isinstance(parameter, dict):
-        raise ValueError(f"parameter {name} must be an object")
-    if parameter.get("unit") != EXPECTED_UNITS[name]:
-        raise ValueError(f"parameter {name} has an unexpected unit")
-    data = parameter.get("data")
-    if not isinstance(data, list) or len(data) != expected_length:
-        raise ValueError(f"parameter {name} data length does not match timestamps")
-    return tuple(optional_number(value, name) for value in data)
